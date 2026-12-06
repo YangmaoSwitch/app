@@ -18,13 +18,22 @@ const accounts: Account[] = [
   { id: "aihubmix", provider_id: "aihubmix", label: "AiHubMix", base_url: "https://aihubmix.com/v1", enabled: false, margin: 0.8, added_at: iso(now - 2 * 864e5), models: ["glm-5.3-flash"] },
 ];
 
+const openrouterRemote = {
+  checked_at: iso(now - 4 * 60e3),
+  items: [
+    { label: "免费模型今日请求", unit: "requests", left: 912, limit: 1000, resets_at: nextMidnightUtc(), gates_free: true },
+    { label: "Key 付费额度", unit: "usd", left: 0.01, limit: 0.01, resets_at: null, gates_free: false },
+  ],
+  error: null,
+};
+
 const usage: AccountUsage[] = [
   {
     account_id: "openrouter", label: "OpenRouter", enabled: true, blocked_until: null, blocked_reason: null, today_requests: 38, today_tokens: 61240,
-    limits: [
-      { label: "20 requests / minute", unit: "requests", used: 2, cap: 18, amount: 20, resets_at: null },
-      { label: "50 requests / day", unit: "requests", used: 38, cap: 45, amount: 50, resets_at: nextMidnightUtc() },
-    ],
+    // the provider's fresh report replaces the local daily cap, so only the per-minute one is listed
+    limits: [{ label: "20 requests / minute", unit: "requests", used: 2, cap: 18, amount: 20, resets_at: null }],
+    remote: openrouterRemote,
+    remote_supported: true,
   },
   { account_id: "siliconflow", label: "硅基流动", enabled: true, blocked_until: null, blocked_reason: null, today_requests: 12, today_tokens: 18400, limits: [] },
   {
@@ -53,12 +62,14 @@ export async function mockInvoke(cmd: string, _args?: Record<string, unknown>): 
       return accounts;
     case "usage":
       return usage;
+    case "check_remote":
+      return _args?.id === "openrouter" ? { ...openrouterRemote, checked_at: iso(Date.now()) } : null;
     case "recent_requests":
       return log;
     case "hourly_usage":
       return Array.from({ length: 24 }, (_, i) => log.filter((r) => r.ts > now - (24 - i) * 3600e3 && r.ts <= now - (23 - i) * 3600e3).length);
     case "app_info":
-      return { version: "0.1.1", commit: "preview", bundled_data: (square as { generated_at?: string }).generated_at?.slice(0, 10) ?? null };
+      return { version: "0.1.3", commit: "preview", bundled_data: (square as { generated_at?: string }).generated_at?.slice(0, 10) ?? null };
     case "gateway_info":
     case "set_port":
     case "set_api_key":

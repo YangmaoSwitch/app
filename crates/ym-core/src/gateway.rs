@@ -18,6 +18,7 @@
 //!   Claude-format requests go to the provider's native Anthropic endpoint. No format
 //!   conversion; a provider without a native Claude endpoint returns an error.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 
@@ -34,7 +35,8 @@ use serde_json::{json, Value};
 
 use crate::accounts::{Account, SecretStore};
 use crate::ledger::Ledger;
-use crate::limits::{Limit, Unit};
+use crate::limits::{Limit, Unit, Window};
+use crate::quota::{self, RemoteStatus};
 use crate::routing::{Needs, Route, AUTO};
 
 /// Upper bound on upstream attempts for one request, so a bad request does not walk every account.
@@ -44,6 +46,12 @@ const MAX_ATTEMPTS: usize = 8;
 const MAX_RETRY_AFTER_SECS: i64 = 3600;
 /// Longest pause taken from a provider-reported reset of an exhausted quota (daily quotas reset within a day).
 const MAX_RESET_SECS: f64 = 86_400.0;
+/// Start of the pause reason set by [`Gateway::check_remote`], so a later check can lift its own pause.
+const REMOTE_REASON: &str = "平台额度接口显示";
+/// After a request is served, the provider's quota endpoint is asked again when its last answer is older than this.
+const REMOTE_REFRESH_SECS: i64 = 600;
+/// A provider's answer is used for routing decisions only while it is at most this old.
+const REMOTE_FRESH_SECS: i64 = 1800;
 
 pub struct Gateway {
     accounts: RwLock<Vec<Account>>,
@@ -54,6 +62,10 @@ pub struct Gateway {
     client: reqwest::Client,
     /// Serialises check-and-reserve so concurrent requests cannot overshoot a cap.
     reserve: tokio::sync::Mutex<()>,
+    /// Last answer of each account's provider quota endpoint.
+    remote: RwLock<HashMap<String, RemoteStatus>>,
+    /// Accounts whose provider quota endpoint is being asked right now (one check at a time per account).
+    checking: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -76,6 +88,10 @@ pub struct AccountUsage {
     pub limits: Vec<LimitUsage>,
     pub today_requests: u64,
     pub today_tokens: u64,
+    /// What the provider itself last reported (accounts whose provider quota endpoint the app can read).
+    pub remote: Option<RemoteStatus>,
+    /// Whether the app can read this account's provider quota endpoint at all.
+    pub remote_supported: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -116,6 +132,8 @@ impl GwError {
 struct Accepted {
     resp: reqwest::Response,
     row: i64,
+    /// Account that served the request.
+    account: String,
     /// `account/model` that served the request.
     served: String,
     /// Rough prompt size (request bytes / 4), used only when the provider reports no usage.
@@ -150,11 +168,55 @@ impl Gateway {
             secrets,
             client,
             reserve: tokio::sync::Mutex::new(()),
+            remote: RwLock::new(HashMap::new()),
+            checking: std::sync::Mutex::new(std::collections::HashSet::new()),
         })
     }
 
     pub fn set_accounts(&self, accounts: Vec<Account>) {
+        self.remote.write().unwrap().retain(|id, _| accounts.iter().any(|a| &a.id == id));
         *self.accounts.write().unwrap() = accounts;
+    }
+
+    /// Ask the provider how much is left on one account (its catalog `quota_api`, when the app can read that
+    /// provider's format) and keep the answer for the usage page. While an amount that gates the free usage is
+    /// used up (to the account's margin), the account is paused until the provider's reset (an hour when it
+    /// gives none, at most a day); a pause from an earlier check is lifted once the provider reports enough.
+    /// Returns None when the account has no readable endpoint or no key; while a check of the account is already
+    /// running, returns the last answer instead of asking twice.
+    pub async fn check_remote(&self, account_id: &str) -> Option<RemoteStatus> {
+        let acct = self.accounts.read().unwrap().iter().find(|a| a.id == account_id).cloned()?;
+        let api = acct.quota_api.clone().filter(|_| quota::supported(&acct.provider_id))?;
+        let key = self.secrets.get(&acct.id)?;
+        if !self.checking.lock().unwrap().insert(acct.id.clone()) {
+            return self.remote.read().unwrap().get(&acct.id).cloned();
+        }
+        let now = Utc::now();
+        let status = match quota::fetch(&self.client, &acct.provider_id, &api, &acct.base_url, &key).await {
+            Ok(items) => RemoteStatus { checked_at: now, items, error: None },
+            Err(e) => RemoteStatus { checked_at: now, items: Vec::new(), error: Some(e.to_string()) },
+        };
+        self.checking.lock().unwrap().remove(&acct.id);
+        if status.error.is_none() {
+            let paused = self.ledger.blocked_until(&acct.id, now).ok().flatten();
+            match quota::exhausted(&status.items, acct.margin) {
+                Some(r) => {
+                    let until = r.resets_at.filter(|t| *t > now).unwrap_or(now + Duration::hours(1)).min(now + Duration::hours(24));
+                    // a longer pause for another reason (e.g. a 402) stays as it is
+                    if paused.as_ref().map_or(true, |(u, _)| *u < until) {
+                        let why = format!("{REMOTE_REASON}{}只剩 {}{}", r.label, amount_text(r.left), quota::unit_text(&r.unit));
+                        let _ = self.ledger.block(&acct.id, until, &why);
+                    }
+                }
+                None => {
+                    if paused.is_some_and(|(_, why)| why.starts_with(REMOTE_REASON)) {
+                        let _ = self.ledger.block(&acct.id, now, "");
+                    }
+                }
+            }
+        }
+        self.remote.write().unwrap().insert(acct.id.clone(), status.clone());
+        Some(status)
     }
 
     /// Model routes from the model square data, best first (see [`crate::routing::parse`]).
@@ -280,26 +342,83 @@ impl Gateway {
         Ok(found)
     }
 
-    /// First limit that would be exceeded by one more request, if any.
-    /// Token limits also count requests still in flight (e.g. long streams) at the average size of the
-    /// finished ones, so several concurrent streams cannot all start just under the cap.
-    fn exceeded(&self, acct: &Account, now: DateTime<Utc>) -> anyhow::Result<Option<(Limit, u64)>> {
-        for l in &acct.limits {
+    /// Why one more request must not go to this account, if it must not.
+    /// * Local limits: one more request, or for tokens the requests still in flight (e.g. long streams) at the
+    ///   average size of the finished ones, would pass the cap.
+    /// * A fresh provider report of requests / tokens left (minus what was sent since the report) is held to the
+    ///   same margin. It replaces the local calendar and one-time limits of its unit, since the provider knows
+    ///   better (e.g. OpenRouter reports whether its 50 or 1000 a day tier applies); per-minute and other rolling
+    ///   limits always count.
+    fn exceeded(&self, acct: &Account, now: DateTime<Utc>) -> anyhow::Result<Option<String>> {
+        let live = self.live_remote(acct, now);
+        let local = |t: chrono::DateTime<chrono::Local>| t.format("%m-%d %H:%M").to_string();
+        for l in acct.limits.iter().filter(|l| !superseded(l, &live)) {
             let since = l.window.start(now, acct.added_at);
             let t = self.ledger.totals_since(&acct.id, since)?;
             let used = if l.unit == Unit::Requests { t.requests } else { t.tokens };
-            let over = match l.unit {
-                Unit::Requests => (used + 1) as f64 > l.cap,
-                Unit::Tokens => {
-                    let (pending, avg) = self.ledger.pending_since(&acct.id, since)?;
-                    used as f64 + pending as f64 * avg.unwrap_or(0.0) >= l.cap
-                }
+            if self.would_pass(acct, l.unit, used as f64, l.cap, since)? {
+                let reset = l.window.next_reset(now, acct.added_at).map(|t| format!("，{} 重置", local(t.with_timezone(&chrono::Local)))).unwrap_or_default();
+                return Ok(Some(format!("已用到本地上限 {used}/{}（{}）{reset}", l.cap, l.label)));
+            }
+        }
+        for (r, unit, reported_at) in &live {
+            let t = self.ledger.totals_since(&acct.id, *reported_at)?;
+            let left = r.left - if *unit == Unit::Requests { t.requests } else { t.tokens } as f64;
+            let (used, cap) = match r.limit {
+                Some(l) if l > 0.0 => (l - left, (l * acct.margin.clamp(0.05, 1.0)).floor().max(1.0)),
+                _ => (-left, 0.0),
             };
-            if over {
-                return Ok(Some((l.clone(), used)));
+            if self.would_pass(acct, *unit, used, cap, *reported_at)? {
+                let reset = r.resets_at.map(|t| format!("，{} 重置", local(t.with_timezone(&chrono::Local)))).unwrap_or_default();
+                return Ok(Some(format!("供应商报告的{}只剩 {}{}{reset}", r.label, amount_text(left.max(0.0)), quota::unit_text(&r.unit))));
             }
         }
         Ok(None)
+    }
+
+    /// Whether one more request would pass `cap`, `used` being counted since `since`.
+    fn would_pass(&self, acct: &Account, unit: Unit, used: f64, cap: f64, since: DateTime<Utc>) -> anyhow::Result<bool> {
+        Ok(match unit {
+            Unit::Requests => used + 1.0 > cap,
+            Unit::Tokens => {
+                let (pending, avg) = self.ledger.pending_since(&acct.id, since)?;
+                used + pending as f64 * avg.unwrap_or(0.0) >= cap
+            }
+        })
+    }
+
+    /// Amounts of requests or tokens that gate the account's free use, from a provider answer at most
+    /// [`REMOTE_FRESH_SECS`] old whose period has not reset since, with their unit and the time of the answer.
+    fn live_remote(&self, acct: &Account, now: DateTime<Utc>) -> Vec<(quota::Remote, Unit, DateTime<Utc>)> {
+        let map = self.remote.read().unwrap();
+        let Some(s) = map.get(&acct.id).filter(|s| s.error.is_none() && now - s.checked_at <= Duration::seconds(REMOTE_FRESH_SECS)) else {
+            return Vec::new();
+        };
+        s.items
+            .iter()
+            .filter(|r| r.gates_free && r.resets_at.map_or(true, |t| t > now))
+            .filter_map(|r| {
+                let unit = match r.unit.as_str() {
+                    "requests" => Unit::Requests,
+                    "tokens" => Unit::Tokens,
+                    _ => return None,
+                };
+                Some((r.clone(), unit, s.checked_at))
+            })
+            .collect()
+    }
+
+    /// After a request was served by `account_id`: ask its provider again in the background when the last answer
+    /// is older than [`REMOTE_REFRESH_SECS`]. Accounts that are not used are not asked this way.
+    fn refresh_remote_soon(self: &Arc<Self>, account_id: &str) {
+        let readable = self.accounts.read().unwrap().iter().any(|a| a.id == account_id && a.quota_api.is_some() && quota::supported(&a.provider_id));
+        let stale = self.remote.read().unwrap().get(account_id).map_or(true, |s| Utc::now() - s.checked_at > Duration::seconds(REMOTE_REFRESH_SECS));
+        if readable && stale {
+            let (gw, id) = (self.clone(), account_id.to_string());
+            tokio::spawn(async move {
+                gw.check_remote(&id).await;
+            });
+        }
     }
 
     /// Try candidates in order until one upstream accepts the request.
@@ -322,9 +441,8 @@ impl Gateway {
                     continue;
                 }
                 match self.exceeded(&acct, now) {
-                    Ok(Some((l, used))) => {
-                        let reset = l.window.next_reset(now, acct.added_at).map(|t| format!("，{} 重置", t.with_timezone(&chrono::Local).format("%m-%d %H:%M"))).unwrap_or_default();
-                        reasons.push(format!("{} 已用到本地上限 {used}/{}（{}）{reset}", acct.id, l.cap, l.label));
+                    Ok(Some(why)) => {
+                        reasons.push(format!("{} {why}", acct.id));
                         continue;
                     }
                     Ok(None) => {}
@@ -346,6 +464,9 @@ impl Gateway {
             if native {
                 req = req.header("x-api-key", &key).header("anthropic-version", "2023-06-01");
             }
+            for (name, value) in provider_headers(&acct.provider_id) {
+                req = req.header(*name, *value);
+            }
             let resp = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
@@ -357,11 +478,17 @@ impl Gateway {
             let status = resp.status().as_u16();
             let now = Utc::now();
             if status == 429 || status == 402 {
-                let (dur, why) = if status == 429 {
-                    let secs = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| retry_after_secs(v, now)).unwrap_or(60);
-                    (Duration::seconds(secs), "平台返回 429")
-                } else {
+                let retry = resp.headers().get("retry-after").and_then(|v| v.to_str().ok()).and_then(|v| retry_after_secs(v, now));
+                let (dur, why) = if status == 402 {
                     (Duration::hours(1), "平台返回 402（额度或余额不足）")
+                } else if let Some(secs) = retry {
+                    (Duration::seconds(secs), "平台返回 429")
+                } else if resp.text().await.unwrap_or_default().contains("insufficient_quota") {
+                    // An OpenAI-style 429 `insufficient_quota` means the balance or quota is used up (e.g. Gonka
+                    // Broker: "Balance exhausted"), not a short rate limit: wait as long as after a 402.
+                    (Duration::hours(1), "平台返回 429（额度已用完）")
+                } else {
+                    (Duration::seconds(60), "平台返回 429")
                 };
                 let _ = self.ledger.block(&acct.id, now + dur, why);
                 let _ = self.ledger.cancel(row);
@@ -392,7 +519,7 @@ impl Gateway {
                 let _ = self.ledger.block(&acct.id, until, &format!("平台响应头 {header} 显示额度已用完"));
             }
             let prompt_estimate = serde_json::to_vec(&body).map(|b| b.len() as u64 / 4).unwrap_or(0);
-            return Ok(Accepted { resp, row, served: format!("{}/{model}", acct.id), prompt_estimate });
+            return Ok(Accepted { resp, row, account: acct.id.clone(), served: format!("{}/{model}", acct.id), prompt_estimate });
         }
         Err(GwError::new(StatusCode::TOO_MANY_REQUESTS, "local_quota_reached", format!("没有可用的账号：{}", reasons.join("；"))))
     }
@@ -403,9 +530,11 @@ impl Gateway {
         accounts
             .iter()
             .map(|a| {
+                let live = self.live_remote(a, now);
                 let limits = a
                     .limits
                     .iter()
+                    .filter(|l| !superseded(l, &live))
                     .map(|l| {
                         let t = self.ledger.totals_since(&a.id, l.window.start(now, a.added_at)).unwrap_or_default();
                         LimitUsage {
@@ -429,6 +558,8 @@ impl Gateway {
                     limits,
                     today_requests: today.requests,
                     today_tokens: today.tokens,
+                    remote: self.remote.read().unwrap().get(&a.id).cloned(),
+                    remote_supported: a.quota_api.is_some() && quota::supported(&a.provider_id),
                 }
             })
             .collect()
@@ -484,6 +615,28 @@ fn retry_after_secs(v: &str, now: DateTime<Utc>) -> Option<i64> {
         Err(_) => (DateTime::parse_from_rfc2822(v).ok()?.with_timezone(&Utc) - now).num_seconds(),
     };
     Some(secs.clamp(1, MAX_RETRY_AFTER_SECS))
+}
+
+/// `12`, `0.4`, `0.0035`: an amount without trailing zeros.
+fn amount_text(x: f64) -> String {
+    format!("{x:.4}").trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Whether a provider's fresh report (see [`Gateway::live_remote`]) replaces this local limit: same unit, and the
+/// limit counts a calendar period or a one-time amount (rolling limits such as per-minute ones always count).
+fn superseded(l: &Limit, live: &[(quota::Remote, Unit, DateTime<Utc>)]) -> bool {
+    !matches!(l.window, Window::Rolling { .. }) && live.iter().any(|(_, unit, _)| *unit == l.unit)
+}
+
+/// Headers some providers need so that a request stays free.
+fn provider_headers(provider_id: &str) -> &'static [(&'static str, &'static str)] {
+    match provider_id {
+        // "When you exceed the free quota and have credits, requests automatically continue on the paid tier at
+        // the listed price. Send X-Free-Fallback: false to disable automatic fallback and receive 429 instead."
+        // (https://bazaarlink.ai/docs)
+        "bazaarlink" => &[("X-Free-Fallback", "false")],
+        _ => &[],
+    }
 }
 
 /// If one of `names` (the account's catalog-listed remaining-quota headers) reports nothing left, when the
@@ -693,7 +846,10 @@ async fn openai(State(gw): State<Arc<Gateway>>, Path(path): Path<String>, header
         })
         .await;
     match accepted {
-        Ok(a) => passthrough(gw, a, stream).await,
+        Ok(a) => {
+            gw.refresh_remote_soon(&a.account);
+            passthrough(gw, a, stream).await
+        }
         Err(e) => e.openai(),
     }
 }
@@ -723,7 +879,10 @@ async fn messages(State(gw): State<Arc<Gateway>>, headers: HeaderMap, body: Byte
         })
         .await;
     match accepted {
-        Ok(a) => passthrough(gw, a, stream).await,
+        Ok(a) => {
+            gw.refresh_remote_soon(&a.account);
+            passthrough(gw, a, stream).await
+        }
         Err(e) => e.anthropic(),
     }
 }
@@ -790,11 +949,16 @@ mod tests {
                             "usage": {"prompt_tokens": 1, "completion_tokens": 1}}));
                         return ([("x-ratelimit-remaining-requests", "0"), ("x-ratelimit-reset-requests", "30s")], body).into_response();
                     }
+                    if v["model"] == "broke" {
+                        let err = json!({"error": {"message": "Balance exhausted. Top up to continue", "type": "insufficient_quota", "code": "insufficient_quota"}});
+                        return (StatusCode::TOO_MANY_REQUESTS, Json(err)).into_response();
+                    }
                     if v["stream"] == true {
                         let sse = "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
                         return ([(header::CONTENT_TYPE, "text/event-stream")], sse.to_string()).into_response();
                     }
                     Json(json!({"id": "x", "model": v["model"], "auth": auth,
+                        "free_fallback": headers.get("x-free-fallback").and_then(|h| h.to_str().ok()),
                         "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "hello"}}],
                         "usage": {"prompt_tokens": 7, "completion_tokens": 3}}))
                     .into_response()
@@ -828,6 +992,7 @@ mod tests {
             model_suffix: None,
             models: vec!["m1".into()],
             quota_headers: Vec::new(),
+            quota_api: None,
         }
     }
 
@@ -944,6 +1109,80 @@ mod tests {
         let (_gw, url) = start(vec![a]).await;
         let r = reqwest::Client::new().post(format!("{url}/v1/chat/completions")).bearer_auth("local-key").json(&json!({"model": "boom"})).send().await.unwrap();
         assert_eq!(r.status(), 500);
+    }
+
+    #[tokio::test]
+    async fn provider_quota_report_replaces_daily_cap_and_pauses() {
+        // an OpenRouter-style /key whose free daily counter the test sets
+        let left = Arc::new(std::sync::atomic::AtomicI64::new(30));
+        let shared = left.clone();
+        let app = Router::new().route(
+            "/v1/key",
+            get(move || {
+                let n = shared.load(std::sync::atomic::Ordering::SeqCst);
+                async move { Json(json!({"data": {"free_model_daily_requests": {"limit": 50, "remaining": n, "used": 50 - n}, "limit": null, "limit_remaining": null}})) }
+            }),
+        );
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", l.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+
+        let mut a = acct("or", &base, 1.0);
+        a.provider_id = "openrouter".into();
+        a.quota_api = Some(format!("GET {base}/key"));
+        // local cap of 1 a day (as if the catalog's smallest tier), already used
+        a.limits = vec![Limit { unit: Unit::Requests, cap: 1.0, amount: 1.0, window: Window::Calendar { period: crate::limits::CalendarPeriod::Day, hour: 0, minute: 0, tz: "UTC".into() }, label: "1 / day".into() }];
+        let gw = Gateway::new(vec![a.clone()], "k".into(), Arc::new(Ledger::in_memory().unwrap()), Arc::new(Keys));
+        let r = gw.ledger.begin("or", "m1", Utc::now()).unwrap();
+        gw.ledger.finish(r, 200, 1, 1).unwrap();
+        assert!(gw.exceeded(&a, Utc::now()).unwrap().is_some());
+
+        // the provider reports 30 of 50 left: that replaces the local daily cap
+        let s = gw.check_remote("or").await.unwrap();
+        assert_eq!((s.error, s.items[0].left), (None, 30.0));
+        assert!(gw.exceeded(&a, Utc::now()).unwrap().is_none());
+        let u = gw.usage();
+        assert!(u[0].remote_supported && u[0].remote.is_some() && u[0].limits.is_empty());
+
+        // used up: paused until the next UTC midnight
+        left.store(0, std::sync::atomic::Ordering::SeqCst);
+        gw.check_remote("or").await.unwrap();
+        let (until, why) = gw.ledger.blocked_until("or", Utc::now()).unwrap().unwrap();
+        let midnight = (Utc::now().date_naive() + chrono::Duration::days(1)).and_hms_opt(0, 0, 0).unwrap().and_utc();
+        assert_eq!((until, why.starts_with(REMOTE_REASON)), (midnight, true));
+        assert!(gw.exceeded(&a, Utc::now()).unwrap().is_some());
+
+        // the provider has some again: the pause from the earlier check is lifted
+        left.store(40, std::sync::atomic::Ordering::SeqCst);
+        gw.check_remote("or").await.unwrap();
+        assert!(gw.ledger.blocked_until("or", Utc::now()).unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn bazaarlink_requests_refuse_the_paid_fallback() {
+        let base = mock_upstream().await;
+        let mut bl = acct("bl", &base, 5.0);
+        bl.provider_id = "bazaarlink".into();
+        let (_gw, url) = start(vec![bl, acct("other", &base, 5.0)]).await;
+        let c = reqwest::Client::new();
+        for (model, want) in [("bl/m1", json!("false")), ("other/m1", Value::Null)] {
+            let v: Value = c.post(format!("{url}/v1/chat/completions")).bearer_auth("local-key").json(&json!({"model": model})).send().await.unwrap().json().await.unwrap();
+            assert_eq!(v["free_fallback"], want, "{model}");
+        }
+    }
+
+    #[tokio::test]
+    async fn insufficient_quota_429_pauses_an_hour() {
+        let base = mock_upstream().await;
+        let mut a = acct("a", &base, 5.0);
+        a.models = vec!["broke".into()];
+        let (gw, url) = start(vec![a]).await;
+        let r = reqwest::Client::new().post(format!("{url}/v1/chat/completions")).bearer_auth("local-key").json(&json!({"model": "broke"})).send().await.unwrap();
+        assert_eq!(r.status(), 429);
+        let u = gw.usage();
+        let left = (u[0].blocked_until.unwrap() - Utc::now()).num_minutes();
+        assert!((58..=60).contains(&left), "{left}");
+        assert!(u[0].blocked_reason.as_deref().unwrap().contains("额度已用完"));
     }
 
     #[tokio::test]

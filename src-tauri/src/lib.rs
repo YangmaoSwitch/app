@@ -12,6 +12,8 @@ use ym_core::ledger::Ledger;
 
 const KEYCHAIN_SERVICE: &str = "yangmao-switch";
 const DEFAULT_PORT: u16 = 17890;
+/// How often the providers' own quota endpoints are asked for accounts in use.
+const REMOTE_EVERY: std::time::Duration = std::time::Duration::from_secs(600);
 const BUNDLED_CATALOG: &str = include_str!("../catalog.snapshot.json");
 const BUNDLED_MODELS: &str = include_str!("../models.snapshot.json");
 const IDENTIFIER: &str = "io.github.yangmaoswitch.app";
@@ -349,6 +351,7 @@ fn add_account_inner(state: &AppState, provider_id: &str, key: &str, base_url: O
 async fn add_account(state: State<'_, AppState>, provider_id: String, key: String, base_url: Option<String>) -> R<Account> {
     let acct = add_account_inner(&state, &provider_id, &key, base_url)?;
     let _ = refresh_models_inner(&state, &acct.id).await;
+    state.gateway.check_remote(&acct.id).await;
     Ok(state.accounts.lock().unwrap().iter().find(|a| a.id == acct.id).cloned().unwrap_or(acct))
 }
 
@@ -416,6 +419,12 @@ fn routed_models(state: State<'_, AppState>) -> Vec<ModelEntry> {
 #[tauri::command]
 fn usage(state: State<'_, AppState>) -> Vec<AccountUsage> {
     state.gateway.usage()
+}
+
+/// Ask the account's provider how much is left (only providers whose quota endpoint the app can read).
+#[tauri::command]
+async fn check_remote(state: State<'_, AppState>, id: String) -> R<Option<ym_core::quota::RemoteStatus>> {
+    Ok(state.gateway.check_remote(&id).await)
 }
 
 #[tauri::command]
@@ -508,6 +517,7 @@ async fn connect_openrouter(app: tauri::AppHandle, state: State<'_, AppState>) -
     .map_err(s)?;
     let acct = add_account_inner(&state, "openrouter", &key, None)?;
     let _ = refresh_models_inner(&state, &acct.id).await;
+    state.gateway.check_remote(&acct.id).await;
     Ok(acct)
 }
 
@@ -603,6 +613,28 @@ pub fn run() {
                     let _ = refresh_models_inner(&st, &a.id).await;
                 }
             });
+            // Keep the providers' own quota reports fresh for accounts in use (a request in the last day). Idle
+            // accounts are asked only when added or refreshed by hand: the app makes no traffic of its own on them
+            // (some providers count any request as activity, e.g. Dahl keeps free tokens while a key is used).
+            let poll = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let st = poll.state::<AppState>();
+                loop {
+                    let since = chrono::Utc::now() - chrono::Duration::hours(24);
+                    let ids: Vec<String> = st
+                        .accounts
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|a| a.enabled && st.gateway.ledger().totals_since(&a.id, since).is_ok_and(|t| t.requests > 0))
+                        .map(|a| a.id.clone())
+                        .collect();
+                    for id in ids {
+                        st.gateway.check_remote(&id).await;
+                    }
+                    tokio::time::sleep(REMOTE_EVERY).await;
+                }
+            });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -619,6 +651,7 @@ pub fn run() {
             list_models,
             routed_models,
             usage,
+            check_remote,
             recent_requests,
             hourly_usage,
             app_info,

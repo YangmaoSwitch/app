@@ -100,6 +100,27 @@ export interface AccountUsage {
   limits: LimitUsage[];
   today_requests: number;
   today_tokens: number;
+  /** what the provider itself last reported, for providers whose quota endpoint the app can read */
+  remote?: RemoteStatus | null;
+  /** whether the app can read this account's provider quota endpoint at all */
+  remote_supported?: boolean;
+}
+
+/** One amount a provider reports for the account. */
+export interface Remote {
+  label: string;
+  unit: string;
+  left: number;
+  limit: number | null;
+  resets_at: string | null;
+  /** running out stops the free usage sent to this account (then the account is paused) */
+  gates_free: boolean;
+}
+
+export interface RemoteStatus {
+  checked_at: string;
+  items: Remote[];
+  error: string | null;
 }
 
 export interface SquareModel {
@@ -247,6 +268,7 @@ export const api = {
   setMargin: (id: string, margin: number) => invoke<void>("set_margin", { id, margin }),
   testAccount: (id: string) => invoke<string>("test_account", { id }),
   usage: () => invoke<AccountUsage[]>("usage"),
+  checkRemote: (id: string) => invoke<RemoteStatus | null>("check_remote", { id }),
   gateway: () => invoke<GatewayInfo>("gateway_info"),
   setPort: (port: number) => invoke<GatewayInfo>("set_port", { port }),
   setApiKey: (key: string | null) => invoke<GatewayInfo>("set_api_key", { key }),
@@ -268,7 +290,10 @@ const UNIT: Record<string, string> = {
   neurons: "Neurons",
   usd: "美元",
   cny: "元",
+  percent: "%",
 };
+/** Unit name as shown after a number. */
+export const unitName = (u: string) => UNIT[u] ?? u;
 const PERIOD: Record<string, string> = {
   second: "每秒",
   minute: "每分钟",

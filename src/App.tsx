@@ -26,7 +26,7 @@ import {
 import TitleBar, { isMac } from "./TitleBar";
 import SubmitDialog, { SubmitPrefill } from "./Submit";
 import { ModelLogo, ProviderLogo } from "./logos";
-import { api, Account, AccountUsage, AppInfo, Catalog, GatewayInfo, LimitUsage, ModelEntry, ModelSquare, SquareModel, Offer, Access, modelKey, squareKeys, quotaShort, priceText, ProviderModels, overageText, Provider, quotaParts, quotaText, REQUIRES, UsageRow } from "./api";
+import { api, Account, AccountUsage, RemoteStatus, unitName, AppInfo, Catalog, GatewayInfo, LimitUsage, ModelEntry, ModelSquare, SquareModel, Offer, Access, modelKey, squareKeys, quotaShort, priceText, ProviderModels, overageText, Provider, quotaParts, quotaText, REQUIRES, UsageRow } from "./api";
 
 type Page = "home" | "catalog" | "models" | "accounts" | "usage" | "connect";
 type ModelsPreset = { sort?: SortKey; access?: "all" | "free"; open?: string };
@@ -1046,7 +1046,7 @@ function AccountsPage(props: { accounts: Account[]; usage: AccountUsage[]; onCha
                     <div className="name">
                       {a.label}
                       <code className="chip plain">{a.id}</code>
-                      {u?.blocked_until && <span className="chip danger">供应商限流到 {new Date(u.blocked_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
+                      {u?.blocked_until && <span className="chip danger" title={u.blocked_reason ?? undefined}>暂停到 {new Date(u.blocked_until).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}</span>}
                       {!a.enabled && <span className="chip">已停用</span>}
                     </div>
                     <div className="desc">
@@ -1170,6 +1170,45 @@ function HourlyChart({ hours }: { hours: number[] }) {
   );
 }
 
+const amountText = (n: number) => n.toLocaleString(undefined, { maximumFractionDigits: 4 });
+
+/** What the provider itself last reported for an account (its quota endpoint), with a manual refresh. */
+function RemoteInfo({ id, r }: { id: string; r: RemoteStatus | null }) {
+  const [busy, setBusy] = useState(false);
+  const at = (s: string) => new Date(s).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" });
+  return (
+    <div>
+      <p className="small">
+        供应商报告 <span className="muted">{r ? `${at(r.checked_at)} 查询` : "尚未查询"}</span>{" "}
+        <button
+          className="btn link small"
+          disabled={busy}
+          onClick={() => {
+            setBusy(true);
+            api.checkRemote(id).finally(() => setBusy(false));
+          }}
+        >
+          {busy ? "查询中…" : r ? "刷新" : "查询"}
+        </button>
+      </p>
+      {r?.error && <p className="muted small">查询失败：{r.error}</p>}
+      {r?.items.map((x, i) => (
+        <p key={i} className="small">
+          {x.label}：剩 <span className="num">{amountText(x.left)}</span>
+          {x.limit != null && (
+            <>
+              {" "}/ <span className="num">{amountText(x.limit)}</span>
+            </>
+          )}
+          {x.unit === "percent" ? "%" : ` ${unitName(x.unit)}`}
+          {x.resets_at && <span className="muted"> · {at(x.resets_at)} 重置</span>}
+          {!x.gates_free && <span className="muted"> · 不影响免费模型</span>}
+        </p>
+      ))}
+    </div>
+  );
+}
+
 function UsagePage({ usage }: { usage: AccountUsage[] }) {
   const [log, setLog] = useState<UsageRow[]>([]);
   const [hours, setHours] = useState<number[]>(Array(24).fill(0));
@@ -1207,7 +1246,7 @@ function UsagePage({ usage }: { usage: AccountUsage[] }) {
             <b className={`num ${near ? "warn-text" : ""}`}>{near}</b>
           </div>
           <div>
-            <span>被供应商限流</span>
+            <span>暂停中</span>
             <b className={`num ${blocked ? "danger-text" : ""}`}>{blocked}</b>
           </div>
         </div>
@@ -1244,13 +1283,14 @@ function UsagePage({ usage }: { usage: AccountUsage[] }) {
                   </div>
                 </div>
                 <div className="meters-wide">
-                  {u.limits.length === 0 && <p className="muted small">这个供应商按积分或余额计量，没法在本机精确计数，以供应商返回为准。</p>}
+                  {u.limits.length === 0 && !u.remote && !u.remote_supported && <p className="muted small">这个供应商按积分或余额计量，没法在本机精确计数，以供应商返回为准。</p>}
                   {u.limits.map((l, i) => (
                     <div key={i}>
                       <Meter l={l} />
                       {l.resets_at && <small className="muted">{new Date(l.resets_at).toLocaleString([], { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 重置</small>}
                     </div>
                   ))}
+                  {(u.remote || u.remote_supported) && <RemoteInfo id={u.account_id} r={u.remote ?? null} />}
                 </div>
               </div>
             ))}

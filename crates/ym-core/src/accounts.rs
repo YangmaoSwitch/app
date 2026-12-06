@@ -36,6 +36,9 @@ pub struct Account {
     /// Response headers in which the provider reports what is left (the catalog's `onboarding.quota_headers`).
     #[serde(default)]
     pub quota_headers: Vec<String>,
+    /// Provider endpoint that reports how much is left (the catalog's `onboarding.quota_api`).
+    #[serde(default)]
+    pub quota_api: Option<String>,
 }
 
 impl Account {
@@ -93,16 +96,18 @@ impl Account {
             model_suffix: api.free_model_rule.as_deref().filter(|r| r.contains(":free")).map(|_| ":free".to_string()),
             models: Vec::new(),
             quota_headers: p.onboarding.quota_headers.clone(),
+            quota_api: p.onboarding.quota_api.clone(),
         })
     }
 
-    /// Re-derive what comes from the catalog entry (local limits, remaining-quota headers), e.g. after the
-    /// catalog changed; returns whether anything changed.
+    /// Re-derive what comes from the catalog entry (local limits, the provider's remaining-quota headers and
+    /// endpoint), e.g. after the catalog changed; returns whether anything changed.
     pub fn apply_catalog(&mut self, p: &Provider) -> bool {
         let limits = limits::derive(&p.quotas, self.margin);
-        let changed = self.limits != limits || self.quota_headers != p.onboarding.quota_headers;
+        let changed = self.limits != limits || self.quota_headers != p.onboarding.quota_headers || self.quota_api != p.onboarding.quota_api;
         self.limits = limits;
         self.quota_headers = p.onboarding.quota_headers.clone();
+        self.quota_api = p.onboarding.quota_api.clone();
         changed
     }
 }
