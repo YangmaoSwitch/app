@@ -33,6 +33,9 @@ pub struct Account {
     /// Model ids reported by the provider's `/models`, after the suffix filter.
     #[serde(default)]
     pub models: Vec<String>,
+    /// Response headers in which the provider reports what is left (the catalog's `onboarding.quota_headers`).
+    #[serde(default)]
+    pub quota_headers: Vec<String>,
 }
 
 impl Account {
@@ -89,7 +92,18 @@ impl Account {
             anthropic_base_url: api.anthropic_base_url.clone(),
             model_suffix: api.free_model_rule.as_deref().filter(|r| r.contains(":free")).map(|_| ":free".to_string()),
             models: Vec::new(),
+            quota_headers: p.onboarding.quota_headers.clone(),
         })
+    }
+
+    /// Re-derive what comes from the catalog entry (local limits, remaining-quota headers), e.g. after the
+    /// catalog changed; returns whether anything changed.
+    pub fn apply_catalog(&mut self, p: &Provider) -> bool {
+        let limits = limits::derive(&p.quotas, self.margin);
+        let changed = self.limits != limits || self.quota_headers != p.onboarding.quota_headers;
+        self.limits = limits;
+        self.quota_headers = p.onboarding.quota_headers.clone();
+        changed
     }
 }
 
@@ -133,7 +147,33 @@ pub fn next_id(provider_id: &str, existing: &[Account]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::check_base_url;
+    use super::{check_base_url, Account};
+    use crate::catalog::Catalog;
+
+    #[test]
+    fn catalog_changes_reach_existing_accounts() {
+        let cat = |quota: &str, headers: &str| {
+            Catalog::from_json(&format!(
+                r#"{{"version":1,"providers":[{{"id":"groq","name":"Groq","homepage":"https://groq.com","region":"global",
+                "api_usable":true,"status":"verified","last_verified":"2026-12-06",
+                "api":{{"protocol":["openai"],"base_url":"https://api.groq.com/openai/v1"}},
+                "signup":{{"url":"https://console.groq.com"}},"quotas":[{quota}],"overage":"blocked",
+                "onboarding":{{"level":"L2","quota_headers":[{headers}]}}}}]}}"#
+            ))
+            .unwrap()
+        };
+        let old = cat(r#"{"unit":"requests","amount":null,"period":"day","scope":"org","evidence":"https://x"}"#, "");
+        let mut a = Account::from_provider("groq".into(), old.provider("groq").unwrap(), None, 0.9).unwrap();
+        assert!(a.limits.is_empty() && a.quota_headers.is_empty());
+        let new = cat(
+            r#"{"unit":"requests","amount":30,"period":"minute","reset":"rolling","scope":"model","evidence":"https://x"}"#,
+            r#""x-ratelimit-remaining-requests""#,
+        );
+        assert!(a.apply_catalog(new.provider("groq").unwrap()));
+        assert_eq!((a.limits.len(), a.limits[0].cap), (1, 27.0));
+        assert_eq!(a.quota_headers, vec!["x-ratelimit-remaining-requests".to_string()]);
+        assert!(!a.apply_catalog(new.provider("groq").unwrap()));
+    }
 
     #[test]
     fn custom_base_url_stays_on_provider_domain() {

@@ -10,6 +10,9 @@
 //!   that offers it, skipping accounts that hit their local cap or were rate limited.
 //! * On 429 / 402 / auth errors / 5xx / timeouts it moves on to the next candidate before
 //!   any byte reaches the client. `<account>/<model>` pins a specific account.
+//! * When a provider reports in its response headers (the catalog's `quota_headers`) that nothing is
+//!   left, the account is paused until the reset the provider gives, so the next request goes elsewhere
+//!   without waiting for a 429. Local counting goes on as well; whichever runs out first stops the account.
 //! * Requests are forwarded with the user's own key; usage is recorded locally.
 //! * Pure forwarding: OpenAI-format requests go to the provider's OpenAI endpoint,
 //!   Claude-format requests go to the provider's native Anthropic endpoint. No format
@@ -39,6 +42,8 @@ const MAX_ATTEMPTS: usize = 8;
 /// Longest pause taken from a provider's `Retry-After`: an absurd value must not park an account for hours;
 /// if the provider still refuses after this, the next 429 pauses it again.
 const MAX_RETRY_AFTER_SECS: i64 = 3600;
+/// Longest pause taken from a provider-reported reset of an exhausted quota (daily quotas reset within a day).
+const MAX_RESET_SECS: f64 = 86_400.0;
 
 pub struct Gateway {
     accounts: RwLock<Vec<Account>>,
@@ -383,6 +388,8 @@ impl Gateway {
             }
             if !resp.status().is_success() {
                 let _ = self.ledger.cancel(row);
+            } else if let Some((until, header)) = exhausted_until(resp.headers(), &acct.quota_headers, now) {
+                let _ = self.ledger.block(&acct.id, until, &format!("平台响应头 {header} 显示额度已用完"));
             }
             let prompt_estimate = serde_json::to_vec(&body).map(|b| b.len() as u64 / 4).unwrap_or(0);
             return Ok(Accepted { resp, row, served: format!("{}/{model}", acct.id), prompt_estimate });
@@ -477,6 +484,71 @@ fn retry_after_secs(v: &str, now: DateTime<Utc>) -> Option<i64> {
         Err(_) => (DateTime::parse_from_rfc2822(v).ok()?.with_timezone(&Utc) - now).num_seconds(),
     };
     Some(secs.clamp(1, MAX_RETRY_AFTER_SECS))
+}
+
+/// If one of `names` (the account's catalog-listed remaining-quota headers) reports nothing left, when the
+/// account may be used again and which header said so; with several, the latest reset wins. The reset comes
+/// from the matching `*-reset-*` header (or `x-ratelimit-reset`); without one, a minute, or an hour for
+/// hourly / daily counters. Limit headers in the list are ignored.
+fn exhausted_until(headers: &HeaderMap, names: &[String], now: DateTime<Utc>) -> Option<(DateTime<Utc>, String)> {
+    let mut out: Option<(DateTime<Utc>, String)> = None;
+    for name in names {
+        let name = name.trim().to_ascii_lowercase();
+        if !name.contains("remaining") {
+            continue;
+        }
+        let left = headers.get(name.as_str()).and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<f64>().ok());
+        if !left.is_some_and(|n| n <= 0.0) {
+            continue;
+        }
+        let secs = [name.replace("remaining", "reset"), "x-ratelimit-reset".to_string()]
+            .iter()
+            .find_map(|h| headers.get(h.as_str()).and_then(|v| v.to_str().ok()).and_then(|v| reset_secs(v, now)))
+            .unwrap_or(if name.contains("day") || name.contains("hour") { 3600.0 } else { 60.0 });
+        let until = now + Duration::milliseconds((secs.clamp(1.0, MAX_RESET_SECS) * 1000.0) as i64);
+        if out.as_ref().map_or(true, |(u, _)| until > *u) {
+            out = Some((until, name));
+        }
+    }
+    out
+}
+
+/// Seconds until a provider-reported reset: a duration (`2m59.56s`, `7.66s`, `6ms`), a number (seconds to
+/// wait, or a Unix time in seconds or milliseconds) or an HTTP / RFC 3339 date.
+fn reset_secs(v: &str, now: DateTime<Utc>) -> Option<f64> {
+    let v = v.trim();
+    let now_s = now.timestamp_millis() as f64 / 1000.0;
+    if let Ok(n) = v.parse::<f64>() {
+        return Some(if n > 1e12 { n / 1000.0 - now_s } else if n > 1e9 { n - now_s } else { n });
+    }
+    if let Some(d) = duration_secs(v) {
+        return Some(d);
+    }
+    let t = DateTime::parse_from_rfc2822(v).or_else(|_| DateTime::parse_from_rfc3339(v)).ok()?;
+    Some(t.timestamp_millis() as f64 / 1000.0 - now_s)
+}
+
+/// `1h2m3.5s`, `2m59.56s`, `6ms` as seconds.
+fn duration_secs(v: &str) -> Option<f64> {
+    let (mut rest, mut total) = (v, 0.0);
+    while !rest.is_empty() {
+        let n = rest.find(|c: char| !(c.is_ascii_digit() || c == '.'))?;
+        let num: f64 = rest[..n].parse().ok()?;
+        rest = &rest[n..];
+        let (unit, len) = if rest.starts_with("ms") {
+            (0.001, 2)
+        } else {
+            match rest.as_bytes()[0] {
+                b'h' => (3600.0, 1),
+                b'm' => (60.0, 1),
+                b's' => (1.0, 1),
+                _ => return None,
+            }
+        };
+        total += num * unit;
+        rest = &rest[len..];
+    }
+    (!v.is_empty()).then_some(total)
 }
 
 /// Text a client actually received in one SSE `data:` event (OpenAI deltas or Anthropic text deltas).
@@ -712,6 +784,12 @@ mod tests {
                     if v["model"] == "boom" {
                         return (StatusCode::INTERNAL_SERVER_ERROR, "upstream down").into_response();
                     }
+                    if v["model"] == "last" {
+                        // served, but the provider says nothing is left until the reset
+                        let body = Json(json!({"id": "x", "model": "last", "choices": [{"finish_reason": "stop", "message": {"role": "assistant", "content": "hi"}}],
+                            "usage": {"prompt_tokens": 1, "completion_tokens": 1}}));
+                        return ([("x-ratelimit-remaining-requests", "0"), ("x-ratelimit-reset-requests", "30s")], body).into_response();
+                    }
                     if v["stream"] == true {
                         let sse = "data: {\"id\":\"1\",\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: {\"choices\":[],\"usage\":{\"prompt_tokens\":2,\"completion_tokens\":1}}\n\ndata: [DONE]\n\n";
                         return ([(header::CONTENT_TYPE, "text/event-stream")], sse.to_string()).into_response();
@@ -749,6 +827,7 @@ mod tests {
             anthropic_base_url: None,
             model_suffix: None,
             models: vec!["m1".into()],
+            quota_headers: Vec::new(),
         }
     }
 
@@ -865,6 +944,70 @@ mod tests {
         let (_gw, url) = start(vec![a]).await;
         let r = reqwest::Client::new().post(format!("{url}/v1/chat/completions")).bearer_auth("local-key").json(&json!({"model": "boom"})).send().await.unwrap();
         assert_eq!(r.status(), 500);
+    }
+
+    #[tokio::test]
+    async fn provider_reported_exhaustion_pauses_account() {
+        let base = mock_upstream().await;
+        let mut a = acct("a", &base, 5.0);
+        a.models = vec!["last".into()];
+        a.quota_headers = vec!["x-ratelimit-remaining-requests".into()];
+        let mut b = acct("b", &base, 5.0);
+        b.models = vec!["last".into()]; // lists no quota headers, so they never pause it
+        let (gw, url) = start(vec![a, b]).await;
+        let c = reqwest::Client::new();
+        let call = || c.post(format!("{url}/v1/chat/completions")).bearer_auth("local-key").json(&json!({"model": "last", "messages": []})).send();
+        for want in ["a/last", "b/last", "b/last"] {
+            let r = call().await.unwrap();
+            assert_eq!(r.status(), 200);
+            assert_eq!(r.headers()["x-yangmao-served-by"], want);
+        }
+        let u = gw.usage();
+        let a = u.iter().find(|x| x.account_id == "a").unwrap();
+        let left = (a.blocked_until.unwrap() - Utc::now()).num_seconds();
+        assert!((20..=30).contains(&left), "{left}");
+        assert!(a.blocked_reason.as_deref().unwrap().contains("x-ratelimit-remaining-requests"));
+        assert!(u.iter().find(|x| x.account_id == "b").unwrap().blocked_until.is_none());
+    }
+
+    #[test]
+    fn exhausted_quota_headers() {
+        let now = Utc::now();
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let mut h = HeaderMap::new();
+        h.insert("x-ratelimit-remaining-requests", "0".parse().unwrap());
+        h.insert("x-ratelimit-reset-requests", "2m30s".parse().unwrap());
+        h.insert("x-ratelimit-remaining-tokens", "5000".parse().unwrap());
+        h.insert("x-ratelimit-limit-requests", "0".parse().unwrap());
+        // only headers the catalog lists count, and a limit header is not what is left
+        assert!(exhausted_until(&h, &[], now).is_none());
+        assert!(exhausted_until(&h, &names(&["x-ratelimit-remaining-tokens", "x-ratelimit-limit-requests"]), now).is_none());
+        let (until, which) = exhausted_until(&h, &names(&["X-RateLimit-Remaining-Requests", "x-ratelimit-remaining-tokens"]), now).unwrap();
+        assert_eq!(((until - now).num_seconds(), which.as_str()), (150, "x-ratelimit-remaining-requests"));
+        // without a reset header: a minute, or an hour for a daily counter; the later one wins
+        let mut d = HeaderMap::new();
+        d.insert("x-ratelimit-remaining-day", "0".parse().unwrap());
+        d.insert("x-ratelimit-remaining-minute", "0".parse().unwrap());
+        let (until, which) = exhausted_until(&d, &names(&["X-RateLimit-Remaining-Minute", "X-RateLimit-Remaining-Day"]), now).unwrap();
+        assert_eq!(((until - now).num_seconds(), which.as_str()), (3600, "x-ratelimit-remaining-day"));
+    }
+
+    #[test]
+    fn provider_reset_values() {
+        let now = Utc::now();
+        let near = |v: &str, want: f64, tol: f64| reset_secs(v, now).is_some_and(|s| (s - want).abs() <= tol);
+        assert!(near("2m59.56s", 179.56, 0.001));
+        assert!(near("7.66s", 7.66, 0.001));
+        assert!(near("6ms", 0.006, 0.0001));
+        assert!(near("1h0m0s", 3600.0, 0.001));
+        assert!(near("30", 30.0, 0.001));
+        assert!(near(&(now.timestamp() + 90).to_string(), 90.0, 1.0)); // Unix seconds
+        assert!(near(&(now.timestamp_millis() + 90_000).to_string(), 90.0, 0.01)); // Unix milliseconds
+        assert!(near(&(now + Duration::seconds(120)).to_rfc2822(), 120.0, 1.0));
+        assert!(near(&(now + Duration::seconds(120)).to_rfc3339(), 120.0, 0.01));
+        for bad in ["", "soon", "5x", "m5", "1.5.2s"] {
+            assert_eq!(reset_secs(bad, now), None, "{bad}");
+        }
     }
 
     #[test]

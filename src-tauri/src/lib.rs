@@ -9,7 +9,6 @@ use ym_core::accounts::{self, Account, AccountFile, SecretStore};
 use ym_core::catalog::{Catalog, CATALOG_URLS, MODELS_URLS};
 use ym_core::gateway::{fetch_models, AccountUsage, Gateway, ModelEntry};
 use ym_core::ledger::Ledger;
-use ym_core::limits;
 
 const KEYCHAIN_SERVICE: &str = "yangmao-switch";
 const DEFAULT_PORT: u16 = 17890;
@@ -199,6 +198,20 @@ impl AppState {
         self.gateway.set_accounts(accounts.to_vec());
         Ok(())
     }
+    /// Bring every account's catalog-derived settings (limits, remaining-quota headers) up to date with `cat`.
+    fn sync_with_catalog(&self, cat: &Catalog) -> Result<(), String> {
+        let mut accounts = self.accounts.lock().unwrap();
+        let mut changed = false;
+        for a in accounts.iter_mut() {
+            if let Some(p) = cat.provider(&a.provider_id) {
+                changed |= a.apply_catalog(p);
+            }
+        }
+        if changed {
+            self.persist(&accounts)?;
+        }
+        Ok(())
+    }
     fn settings_path(&self) -> PathBuf {
         self.data_dir.join("settings.json")
     }
@@ -281,6 +294,7 @@ async fn get_catalog(state: State<'_, AppState>, refresh: bool) -> R<Catalog> {
             Ok((text, cat)) => {
                 std::fs::write(&cache, &text).map_err(s)?;
                 *state.catalog.lock().unwrap() = cat.clone();
+                state.sync_with_catalog(&cat)?;
                 return Ok(cat);
             }
             Err(e) if refresh => return Err(e),
@@ -361,7 +375,7 @@ fn set_margin(state: State<'_, AppState>, id: String, margin: f64) -> R<()> {
     for a in accounts.iter_mut().filter(|a| a.id == id) {
         a.margin = margin.clamp(0.05, 1.0);
         if let Some(p) = catalog.provider(&a.provider_id) {
-            a.limits = limits::derive(&p.quotas, a.margin);
+            a.apply_catalog(p);
         }
     }
     state.persist(&accounts)
@@ -548,7 +562,17 @@ pub fn run() {
             settings.save(&settings_path).ok();
 
             let file = AccountFile::new(data_dir.join("accounts.json"));
-            let accounts = file.load().unwrap_or_default();
+            let mut accounts = file.load().unwrap_or_default();
+            // Limits and remaining-quota headers follow the catalog, which may have changed since an account was added.
+            let mut synced = false;
+            for a in accounts.iter_mut() {
+                if let Some(p) = catalog.provider(&a.provider_id) {
+                    synced |= a.apply_catalog(p);
+                }
+            }
+            if synced {
+                file.save(&accounts).ok();
+            }
             let ledger = Arc::new(Ledger::open(&data_dir.join("usage.db"))?);
             let gateway = Gateway::new(accounts.clone(), settings.api_key.clone(), ledger, Arc::new(Keychain));
             // Routes for `auto` and cross-provider model names: cached model square data, else the bundled snapshot.
